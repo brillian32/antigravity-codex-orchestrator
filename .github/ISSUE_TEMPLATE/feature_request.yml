@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a workflow improvement, template enhancement, or runner capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow pain point or limitation are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How should this work while keeping the skill lightweight and safe?
+    validations:
+      required: true

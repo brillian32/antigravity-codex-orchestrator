@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify executable permissions & Bash syntax
+        run: |
+          test -x scripts/run-codex.sh
+          bash -n scripts/run-codex.sh
+
+      - name: Run ShellCheck
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            if command -v brew >/dev/null 2>&1; then
+              brew install shellcheck
+            else
+              echo "shellcheck not installed on runner"
+              exit 1
+            fi
+          fi
+          shellcheck scripts/run-codex.sh
+
+      - name: Validate SKILL.md frontmatter & referenced assets
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          import sys
+
+          root = Path(".")
+          skill = (root / "SKILL.md").read_text(encoding="utf-8")
+          if not skill.startswith("---\n"):
+              sys.exit("SKILL.md missing YAML frontmatter")
+          frontmatter = skill.split("---\n", 2)[1]
+          for required in ("name:", "description:"):
+              if required not in frontmatter:
+                  sys.exit(f"SKILL.md frontmatter missing {required}")
+
+          for rel in (
+              "scripts/run-codex.sh",
+              "resources/plan-task.md",
+              "resources/execute-task.md",
+              "resources/review-task.md",
+              "README.md",
+              "LICENSE",
+          ):
+              if not (root / rel).is_file():
+                  sys.exit(f"Missing required file: {rel}")
+
+          print("Skill structure and frontmatter valid.")
+          EOF
+
+      - name: Test runner argument guards
+        run: |
+          ./scripts/run-codex.sh --help >/dev/null 2>&1
+
+          # Missing required flags must fail
+          if ./scripts/run-codex.sh 2>/dev/null; then
+            echo "Expected failure when required flags are missing"; exit 1
+          fi
+
+          # Invalid mode must fail
+          if ./scripts/run-codex.sh --mode invalid --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null; then
+            echo "Expected failure for invalid --mode"; exit 1
+          fi
+
+          # danger-full-access must be rejected
+          if ./scripts/run-codex.sh --mode execute --sandbox danger-full-access --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null; then
+            echo "Expected failure for disallowed sandbox"; exit 1
+          fi
+
+          # --resume-last outside execute mode must be rejected
+          if ./scripts/run-codex.sh --mode review --resume-last --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null; then
+            echo "Expected failure for --resume-last in review mode"; exit 1
+          fi
+
+          echo "All runner guard tests passed."

@@ -1,0 +1,27 @@
+name: Bug Report
+description: Report a bug in SKILL.md, scripts/run-codex.sh, or task templates
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clearly describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, shell version, Antigravity surface (IDE / App / agy CLI), and `codex --version`
+      placeholder: "macOS 15.x / zsh / Antigravity IDE / codex-cli 0.172.0"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce & relevant output
+      description: Paste sanitized runner output or trace tail (never include API keys or secrets).
+    validations:
+      required: true

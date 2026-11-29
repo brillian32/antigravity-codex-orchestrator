@@ -281,7 +281,7 @@ fi
 START_TS="$(date +%s)"
 set +e
 (
-  cd "$WORK_DIR"
+  cd "$WORK_DIR" || exit 1
   "$CODEX_BIN" "${ARGS[@]}" < "$TASK_FILE" > "$TRACE_FILE" 2>&1
 )
 EXIT_CODE=$?
