@@ -18,7 +18,8 @@ REASONING_EFFORT=""
 RESUME_LAST=0
 SESSION_ID=""
 SKIP_GIT_CHECK=0
-EPHEMERAL_OVERRIDE=""
+EPHEMERAL_SET=0
+PERSIST_SET=0
 IMAGES=()
 
 usage() {
@@ -57,8 +58,8 @@ while [[ $# -gt 0 ]]; do
     --resume-last) RESUME_LAST=1; shift ;;
     --session-id) SESSION_ID="${2:-}"; shift 2 ;;
     --skip-git-check) SKIP_GIT_CHECK=1; shift ;;
-    --ephemeral) EPHEMERAL_OVERRIDE="1"; shift ;;
-    --persist) EPHEMERAL_OVERRIDE="0"; shift ;;
+    --ephemeral) EPHEMERAL_SET=1; shift ;;
+    --persist) PERSIST_SET=1; shift ;;
     --image) IMAGES+=("${2:-}"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
@@ -104,8 +105,15 @@ if [[ "$SANDBOX" != "read-only" && "$SANDBOX" != "workspace-write" ]]; then
   exit 2
 fi
 
-if [[ -n "$EPHEMERAL_OVERRIDE" ]]; then
-  EPHEMERAL="$EPHEMERAL_OVERRIDE"
+if [[ "$EPHEMERAL_SET" -eq 1 && "$PERSIST_SET" -eq 1 ]]; then
+  echo "[CODEX-ORCHESTRATOR] Cannot combine --ephemeral and --persist." >&2
+  exit 2
+fi
+
+if [[ "$EPHEMERAL_SET" -eq 1 ]]; then
+  EPHEMERAL=1
+elif [[ "$PERSIST_SET" -eq 1 ]]; then
+  EPHEMERAL=0
 fi
 
 if [[ "$RESUME_LAST" -eq 1 && -n "$SESSION_ID" ]]; then
@@ -148,6 +156,8 @@ resolve_codex_bin() {
     "/Applications/Codex.app/Contents/Resources/codex"
     "$HOME/.local/bin/codex"
     "$HOME/.codex/packages/standalone/current/bin/codex"
+    "/opt/homebrew/bin/codex"
+    "/usr/local/bin/codex"
   )
 
   local best_bin=""
@@ -204,7 +214,7 @@ rm -f "$SUMMARY_FILE" "$TRACE_FILE"
 # Detect Git repository & guard .codex-tasks/ + record baseline HEAD
 IS_GIT_REPO=0
 HEAD_BEFORE="NOT_GIT"
-if git -C "$WORK_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+if command -v git >/dev/null 2>&1 && git -C "$WORK_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   IS_GIT_REPO=1
   GIT_COMMON_DIR="$(git -C "$WORK_DIR" rev-parse --git-common-dir 2>/dev/null || true)"
   if [[ -n "$GIT_COMMON_DIR" ]]; then

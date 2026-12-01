@@ -1,14 +1,15 @@
 ---
 name: codex-orchestrator
 description: >-
-  Antigravity-only global multi-agent orchestration skill that pairs the active
-  Antigravity model (chief architect, high-level guide, explainer, and writer)
-  with the local OpenAI Codex CLI (detailed planner, code executor, and
-  independent code/security reviewer). Activate whenever a project task requires
-  concrete or complex engineering planning, concrete code implementation,
-  refactoring, bug fixing, code review, or vulnerability auditing. Keep pure
-  architecture Q&A, codebase explanations, macro framing, and documentation or
-  copywriting tasks directly in Antigravity without delegating writing to Codex.
+  Antigravity-only global multi-agent orchestration skill (macOS, Linux, and
+  Windows) that pairs the active Antigravity model (chief architect, high-level
+  guide, explainer, and writer) with the local OpenAI Codex CLI (detailed
+  planner, code executor, and independent code/security reviewer). Activate
+  whenever a project task requires concrete or complex engineering planning,
+  concrete code implementation, refactoring, bug fixing, code review, or
+  vulnerability auditing. Keep pure architecture Q&A, codebase explanations,
+  macro framing, and documentation or copywriting tasks directly in Antigravity
+  without delegating writing to Codex.
 ---
 
 # Codex Orchestrator (Antigravity 主干 + Codex CLI 子代理)
@@ -35,12 +36,12 @@ Operate strictly under the role boundaries, context-retrieval rules, and safety 
 
 ### Sub-Agent Role: Local Codex CLI (子)
 - **Responsible for**:
-  1. **Detailed Task Planning (`--mode plan`, `read-only` sandbox)** — mandatory for concrete and complex task planning. Inspects the repo in depth and produces actionable, file-level plans.
-  2. **Concrete Task Execution (`--mode execute`, `workspace-write` sandbox)** — mandatory for concrete and complex coding, refactoring, bug fixing, and running local builds/tests/linters.
-  3. **Final Code Review & Vulnerability Audit (`--mode review`, fresh ephemeral `read-only` sandbox)** — independent post-implementation review for defects, edge cases, architectural drift, and security vulnerabilities.
+  1. **Detailed Task Planning (`plan` mode, `read-only` sandbox)** — mandatory for concrete and complex task planning. Inspects the repo in depth and produces actionable, file-level plans.
+  2. **Concrete Task Execution (`execute` mode, `workspace-write` sandbox)** — mandatory for concrete and complex coding, refactoring, bug fixing, and running local builds/tests/linters.
+  3. **Final Code Review & Vulnerability Audit (`review` mode, fresh ephemeral `read-only` sandbox)** — independent post-implementation review for defects, edge cases, architectural drift, and security vulnerabilities.
 - **HARD CONSTRAINTS (严禁越界)**:
   1. **NEVER perform Git commits or history-mutating commands** (`git commit`, `git push`, `git reset --hard`, `git checkout --`, `git rebase`, `git clean -fd`, `git tag`, etc.). Only read-only `git status` / `git diff` / `git log` are permitted.
-  2. **NEVER author final user-facing documentation/copywriting.** If Antigravity needs low-level code facts for writing docs, Codex may only return raw factual findings (`--mode plan` / read-only) for Antigravity to write up.
+  2. **NEVER author final user-facing documentation/copywriting.** If Antigravity needs low-level code facts for writing docs, Codex may only return raw factual findings (`plan` mode / read-only) for Antigravity to write up.
 
 ---
 
@@ -50,9 +51,9 @@ Operate strictly under the role boundaries, context-retrieval rules, and safety 
 | :--- | :--- | :--- |
 | Architecture Q&A, framework explanation, macro design, high-level direction | **Antigravity directly** | No Codex needed |
 | Documentation, README, tech specs/prose, reports, copywriting | **Antigravity directly** | Optional read-only Codex fact lookup only if needed |
-| Concrete / complex engineering planning | **Delegate to Codex** | `--mode plan` (`read-only`, ephemeral) |
-| Concrete / complex coding, bugfix, refactoring | **Delegate to Codex** | `--mode execute` (`workspace-write`, persisted) |
-| Final code review & security/vulnerability audit | **Delegate to Codex** | `--mode review` (`read-only`, fresh ephemeral) |
+| Concrete / complex engineering planning | **Delegate to Codex** | `plan` (`read-only`, ephemeral) |
+| Concrete / complex coding, bugfix, refactoring | **Delegate to Codex** | `execute` (`workspace-write`, persisted) |
+| Final code review & security/vulnerability audit | **Delegate to Codex** | `review` (`read-only`, fresh ephemeral) |
 
 ---
 
@@ -60,13 +61,13 @@ Operate strictly under the role boundaries, context-retrieval rules, and safety 
 
 Codex CLI can emit huge intermediate reasoning and tool traces. **NEVER pull Codex's full execution context into your conversation by default.**
 
-The runner script automatically separates output into two files:
-- **Final Summary (`*-summary.md`)**: captured via `--output-last-message` (compact final answer).
+Both native runners (`scripts/run-codex.sh` on macOS/Linux and `scripts/run-codex.ps1` on Windows) automatically separate output into two files:
+- **Final Summary (`*-summary.md`)**: captured via `-o` / `--output-last-message` (compact final answer).
 - **Full Trace Log (`*-trace.log`)**: full Codex stdout/stderr saved silently on disk (NOT printed to terminal).
 
 Follow this strict two-tier reading order:
 1. **Tier 1 (Default — Always start here)**:
-   - Read the compact ~10-line status block printed by `run-codex.sh`.
+   - Read the compact ~8-line `[CODEX-ORCHESTRATOR]` status block printed by the runner.
    - Read **ONLY** `*-summary.md` via `read_file`.
    - If you fully understand the summary and it answers everything needed, **stop reading Codex artifacts** and synthesize a clear, human-readable response for the user.
 2. **Tier 2 (Targeted Deepening — ONLY when Tier 1 is unclear or insufficient)**:
@@ -78,11 +79,13 @@ Follow this strict two-tier reading order:
 
 ## 4. End-to-End Orchestration Workflow
 
-### Step 0: Workspace & Artifact Directory Prep
-1. Identify `<workspace>` (absolute path of the active project root).
-2. Check whether `<workspace>` is a Git repo (`git -C "<workspace>" rev-parse --is-inside-work-tree`).
-   - If Git repo: store task artifacts in `<workspace>/.codex-tasks/`. (`run-codex.sh` automatically registers `.codex-tasks/` in `<git-common-dir>/info/exclude` so neither `git status` nor `.gitignore` is touched.)
-   - If NOT a Git repo: pass `--skip-git-check` to `run-codex.sh` (artifacts can live in `<workspace>/.codex-tasks/` or `/tmp/codex-tasks/`).
+### Step 0: Workspace, OS & Artifact Directory Prep
+1. Identify `<workspace>` (absolute path of the active project root) and host OS:
+   - **macOS / Linux**: invoke `scripts/run-codex.sh` with `bash`.
+   - **Windows**: invoke `scripts/run-codex.ps1` with `powershell -NoProfile -ExecutionPolicy Bypass -File ...` (works on built-in Windows PowerShell 5.1; `pwsh -NoProfile -File ...` also works when PowerShell 7+ is installed).
+2. Check whether `<workspace>` is a Git repo (`git -C "<workspace>" rev-parse --is-inside-work-tree`):
+   - If Git repo: store task artifacts in `<workspace>/.codex-tasks/`. Both runners automatically register `.codex-tasks/` in `<git-common-dir>/info/exclude` so neither `git status` nor `.gitignore` is touched.
+   - If NOT a Git repo: pass `--skip-git-check` (Unix) or `-SkipGitCheck` (Windows).
 3. Use monotonic task prefixes (`001-<slug>`, `002-<slug>`, ...).
 
 ### Step 1: Frame High-Level Direction (Antigravity)
@@ -90,62 +93,66 @@ Follow this strict two-tier reading order:
 - Define **only** the macro goal, architectural boundaries, key invariants, and non-goals.
 - **Stop before listing detailed implementation steps** — leave concrete decomposition to Codex.
 
-### Step 2: Detailed Planning (`--mode plan`)
+### Step 2: Detailed Planning (`plan` mode)
 1. Fill `./resources/plan-task.md` with your high-level direction and constraints, and write it to `<task-dir>/<id>-plan-brief.md`.
-2. Dispatch Codex in read-only mode:
+2. Dispatch Codex in read-only mode (choose the OS-matching command):
    ```bash
-   bash "$HOME/.gemini/config/skills/codex-orchestrator/scripts/run-codex.sh" \
+   # macOS / Linux
+   bash "<skill-dir>/scripts/run-codex.sh" \
      --mode plan \
      --work-dir "<workspace>" \
      --task-file "<task-dir>/<id>-plan-brief.md" \
      --summary-file "<task-dir>/<id>-plan-summary.md"
    ```
+   ```powershell
+   # Windows (PowerShell 5.1 or pwsh 7+)
+   powershell -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>\scripts\run-codex.ps1" `
+     -Mode plan `
+     -WorkDir "<workspace>" `
+     -TaskFile "<task-dir>\<id>-plan-brief.md" `
+     -SummaryFile "<task-dir>\<id>-plan-summary.md"
+   ```
 3. Apply the **Two-Tier Context Retrieval Protocol** on `<id>-plan-summary.md`.
 4. Translate and restructure the plan into clean, readable prose for the user (highlighting approach, scope, trade-offs, and risks — never pasting raw AI output).
 5. **Default Gate**: Wait for user approval before moving to Step 3, **unless** the user explicitly asked to plan and execute end-to-end without pausing.
 
-### Step 3: Concrete Execution (`--mode execute`)
+### Step 3: Concrete Execution (`execute` mode)
 1. Fill `./resources/execute-task.md` referencing the approved plan file path (`<task-dir>/<id>-plan-summary.md`), any user adjustments, architectural boundaries, and verification expectations. Write it to `<task-dir>/<id>-exec-brief.md`.
 2. Dispatch Codex in `workspace-write` mode:
    ```bash
-   bash "$HOME/.gemini/config/skills/codex-orchestrator/scripts/run-codex.sh" \
+   # macOS / Linux
+   bash "<skill-dir>/scripts/run-codex.sh" \
      --mode execute \
      --work-dir "<workspace>" \
      --task-file "<task-dir>/<id>-exec-brief.md" \
      --summary-file "<task-dir>/<id>-exec-summary.md"
    ```
+   ```powershell
+   # Windows
+   powershell -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>\scripts\run-codex.ps1" `
+     -Mode execute `
+     -WorkDir "<workspace>" `
+     -TaskFile "<task-dir>\<id>-exec-brief.md" `
+     -SummaryFile "<task-dir>\<id>-exec-summary.md"
+   ```
 3. Check the runner's compact output:
-   - Confirm `STATUS=OK` and `GIT_HEAD_UNCHANGED=true`. If `GIT_COMMIT_VIOLATION=TRUE`, stop immediately and alert the user!
+   - Confirm `STATUS=OK` and `GIT_HEAD_UNCHANGED=true`. If `GIT_COMMIT_VIOLATION=true`, stop immediately and alert the user!
    - Note the `SESSION_ID` printed by the script (used if rework is needed).
 4. Apply the **Two-Tier Context Retrieval Protocol** on `<id>-exec-summary.md`.
 
-### Step 4: Final Code Review & Vulnerability Audit (`--mode review`)
+### Step 4: Final Code Review & Vulnerability Audit (`review` mode)
 Run this after any meaningful code modification (always in a **fresh ephemeral `read-only` session** so Codex reviews with fresh eyes and does not overwrite the execution session):
 1. Fill `./resources/review-task.md` with the task goal, architectural constraints, and what diff/scope to audit. Write it to `<task-dir>/<id>-review-brief.md`.
-2. Dispatch Codex:
-   ```bash
-   bash "$HOME/.gemini/config/skills/codex-orchestrator/scripts/run-codex.sh" \
-     --mode review \
-     --work-dir "<workspace>" \
-     --task-file "<task-dir>/<id>-review-brief.md" \
-     --summary-file "<task-dir>/<id>-review-summary.md"
-   ```
+2. Dispatch Codex with `--mode review` (Unix) or `-Mode review` (Windows) and `<id>-review-summary.md`.
 3. Apply the **Two-Tier Context Retrieval Protocol** on `<id>-review-summary.md`.
 
 ### Step 5: Targeted Rework (When Review Reports `NEEDS_FIX`)
 If the review uncovers `CRITICAL` or `HIGH` defects/vulnerabilities:
 1. Write a concise rework brief (`<task-dir>/<id>-rework-1-brief.md`) listing the confirmed issues (`file:line`, root cause, expected fix) while reiterating the Git no-commit ban.
 2. Resume the execution session so Codex retains its implementation context:
-   ```bash
-   bash "$HOME/.gemini/config/skills/codex-orchestrator/scripts/run-codex.sh" \
-     --mode execute \
-     --resume-last \
-     --work-dir "<workspace>" \
-     --task-file "<task-dir>/<id>-rework-1-brief.md" \
-     --summary-file "<task-dir>/<id>-rework-1-summary.md"
-   ```
-   *(If multiple Codex sessions ran concurrently in the same directory, pass `--session-id "<SESSION_ID>"` from Step 3 instead of `--resume-last`.)*
-3. Re-run Step 4 (`--mode review`) to confirm the fixes. Cap automatic rework at **2 rounds**; if unresolved after 2 rounds, halt and clearly explain the blocker to the user.
+   - **macOS / Linux**: pass `--mode execute --resume-last` (or `--session-id "<SESSION_ID>"`)
+   - **Windows**: pass `-Mode execute -ResumeLast` (or `-SessionId "<SESSION_ID>"`)
+3. Re-run Step 4 (`review` mode) to confirm the fixes. Cap automatic rework at **2 rounds**; if unresolved after 2 rounds, halt and clearly explain the blocker to the user.
 
 ### Step 6: User-Facing Synthesis (Antigravity)
 Present a crisp, human-friendly summary in your own voice:
@@ -156,26 +163,26 @@ Present a crisp, human-friendly summary in your own voice:
 
 ---
 
-## 5. Runner Script Flags & Async Execution Rules
+## 5. Cross-Platform Runner Reference & Async Rules
 
-Script path: `~/.gemini/config/skills/codex-orchestrator/scripts/run-codex.sh`
-(Expand `$HOME` to the concrete literal path `<user-home>/.gemini/config/skills/codex-orchestrator/scripts/run-codex.sh` when invoking `run_command`, and avoid shell sub-expressions like `$(...)`. The script automatically picks the newest installed `codex` binary across `PATH` and macOS app bundles, or honors `CODEX_BIN` if explicitly set.)
+Resolve `<skill-dir>` to the concrete literal directory containing this `SKILL.md` (typically `<user-home>/.gemini/config/skills/codex-orchestrator` on macOS/Linux or `<user-home>\.gemini\config\skills\codex-orchestrator` on Windows), and avoid shell sub-expressions like `$(...)` in command arguments. Both runners automatically select the newest installed `codex` binary across `PATH` and standard app/installer paths, or honor `CODEX_BIN` if explicitly set.
 
-### Supported Flags
-- `--mode <plan|execute|review>` *(required)*
-  - `plan`: defaults to `--sandbox read-only` + `--ephemeral`
-  - `execute`: defaults to `--sandbox workspace-write` + persisted session
-  - `review`: defaults to `--sandbox read-only` + `--ephemeral`
-- `--work-dir <abs-path>` *(required)*
-- `--task-file <abs-path>` *(required)*: UTF-8 prompt file piped to Codex via stdin
-- `--summary-file <abs-path>` *(required)*: destination for Codex's final message (`-o`)
-- `--trace-file <abs-path>` *(optional)*: defaults to `<summary-stem>-trace.log`
-- `--model <model>` *(optional)*: override Codex default model for this run only
-- `--reasoning-effort <minimal|low|medium|high|xhigh|max>` *(optional)*: override `model_reasoning_effort` for this run only (omit by default to respect `~/.codex/config.toml`)
-- `--resume-last` *(optional, `execute` mode)*: resume the latest persisted Codex session in `--work-dir`
-- `--session-id <uuid>` *(optional, `execute` mode)*: resume a specific persisted Codex session
-- `--image <abs-path>` *(optional, repeatable)*: attach reference screenshot/diagram
-- `--skip-git-check` *(optional)*: allow running outside a Git repository
+### Flag Parity Table
+
+| macOS / Linux (`run-codex.sh`) | Windows (`run-codex.ps1`) | Purpose |
+| :--- | :--- | :--- |
+| `--mode <plan\|execute\|review>` | `-Mode <plan\|execute\|review>` | Required. `plan`/`review`: `read-only` + ephemeral; `execute`: `workspace-write` + persisted |
+| `--work-dir <dir>` | `-WorkDir <dir>` | Required. Absolute workspace root path |
+| `--task-file <file>` | `-TaskFile <file>` | Required. UTF-8 brief piped via stdin |
+| `--summary-file <file>` | `-SummaryFile <file>` | Required. Final message output path (`-o`) |
+| `--trace-file <file>` | `-TraceFile <file>` | Optional. Defaults to `<summary-stem>-trace.log` |
+| `--sandbox <read-only\|workspace-write>` | `-Sandbox <read-only\|workspace-write>` | Optional sandbox override (`danger-full-access` rejected) |
+| `--model <model>` | `-Model <model>` | Optional per-run model override |
+| `--reasoning-effort <level>` | `-ReasoningEffort <level>` | Optional per-run `model_reasoning_effort` override (`minimal`..`max`) |
+| `--resume-last` / `--session-id <uuid>` | `-ResumeLast` / `-SessionId <uuid>` | Optional (`execute` mode only). Resume prior session |
+| `--image <file>` (repeatable) | `-Image <file1>,<file2>` | Optional. Attach reference screenshot/diagram |
+| `--skip-git-check` | `-SkipGitCheck` | Optional. Allow running outside a Git repo |
+| `--ephemeral` / `--persist` | `-Ephemeral` / `-Persist` | Optional session persistence override |
 
 ### Async Execution Rule
 Complex planning, coding, and review tasks often take **30–240 seconds**.

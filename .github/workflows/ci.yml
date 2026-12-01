@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 jobs:
-  validate:
+  validate-unix:
     name: Validate (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -39,7 +39,7 @@ jobs:
           fi
           shellcheck scripts/run-codex.sh
 
-      - name: Validate SKILL.md frontmatter & referenced assets
+      - name: Validate SKILL.md frontmatter & repo assets
         run: |
           python3 - <<'EOF'
           from pathlib import Path
@@ -56,11 +56,13 @@ jobs:
 
           for rel in (
               "scripts/run-codex.sh",
+              "scripts/run-codex.ps1",
               "resources/plan-task.md",
               "resources/execute-task.md",
               "resources/review-task.md",
               "README.md",
               "LICENSE",
+              ".gitattributes",
           ):
               if not (root / rel).is_file():
                   sys.exit(f"Missing required file: {rel}")
@@ -68,28 +70,263 @@ jobs:
           print("Skill structure and frontmatter valid.")
           EOF
 
-      - name: Test runner argument guards
+      - name: Test run-codex.sh guards & mock end-to-end invariants
         run: |
+          set -euo pipefail
           ./scripts/run-codex.sh --help >/dev/null 2>&1
+          ! ./scripts/run-codex.sh 2>/dev/null
+          ! ./scripts/run-codex.sh --mode invalid --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
+          ! ./scripts/run-codex.sh --mode execute --sandbox danger-full-access --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
+          ! ./scripts/run-codex.sh --mode review --resume-last --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
+          ! ./scripts/run-codex.sh --mode plan --ephemeral --persist --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
 
-          # Missing required flags must fail
-          if ./scripts/run-codex.sh 2>/dev/null; then
-            echo "Expected failure when required flags are missing"; exit 1
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          # Create mock codex CLI
+          MOCK_BIN="$TMP_DIR/mock-codex"
+          cat > "$MOCK_BIN" <<'MOCK'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "${1:-}" == "--version" ]]; then
+            echo "codex-cli 0.172.0"
+            exit 0
           fi
-
-          # Invalid mode must fail
-          if ./scripts/run-codex.sh --mode invalid --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null; then
-            echo "Expected failure for invalid --mode"; exit 1
+          OUT=""
+          WORKDIR="."
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              -o) OUT="$2"; shift 2 ;;
+              -C) WORKDIR="$2"; shift 2 ;;
+              *) shift ;;
+            esac
+          done
+          PROMPT="$(cat)"
+          echo "session id: 11111111-2222-3333-4444-555555555555"
+          echo "received prompt: $PROMPT"
+          if [[ "${MOCK_COMMIT:-0}" == "1" ]]; then
+            echo "rogue" > "$WORKDIR/rogue.txt"
+            git -C "$WORKDIR" add rogue.txt
+            git -C "$WORKDIR" commit -m "rogue commit" >/dev/null
           fi
+          printf 'Mock summary OK: %s\n' "$PROMPT" > "$OUT"
+          MOCK
+          chmod +x "$MOCK_BIN"
 
-          # danger-full-access must be rejected
-          if ./scripts/run-codex.sh --mode execute --sandbox danger-full-access --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null; then
-            echo "Expected failure for disallowed sandbox"; exit 1
-          fi
+          # Init test git repo
+          REPO="$TMP_DIR/repo"
+          mkdir -p "$REPO/.codex-tasks"
+          git -C "$REPO" init -b main >/dev/null
+          git -C "$REPO" config user.email "ci@test.local"
+          git -C "$REPO" config user.name "CI"
+          echo "hello" > "$REPO/a.txt"
+          git -C "$REPO" add a.txt && git -C "$REPO" commit -m "init" >/dev/null
+          printf '中文UTF-8任务单验证\n' > "$REPO/.codex-tasks/task.md"
 
-          # --resume-last outside execute mode must be rejected
-          if ./scripts/run-codex.sh --mode review --resume-last --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null; then
-            echo "Expected failure for --resume-last in review mode"; exit 1
-          fi
+          # 1. Normal plan run
+          OUT_TEXT="$(CODEX_BIN="$MOCK_BIN" ./scripts/run-codex.sh --mode plan --work-dir "$REPO" \
+            --task-file "$REPO/.codex-tasks/task.md" \
+            --summary-file "$REPO/.codex-tasks/out-summary.md")"
+          echo "$OUT_TEXT"
+          echo "$OUT_TEXT" | grep -q "STATUS=OK"
+          echo "$OUT_TEXT" | grep -q "SESSION_ID=11111111-2222-3333-4444-555555555555"
+          echo "$OUT_TEXT" | grep -q "GIT_HEAD_UNCHANGED=true"
+          grep -q "中文UTF-8任务单验证" "$REPO/.codex-tasks/out-summary.md"
+          grep -qxF ".codex-tasks/" "$REPO/.git/info/exclude"
+          test -z "$(git -C "$REPO" status --short)"
 
-          echo "All runner guard tests passed."
+          # 2. Rogue git commit must trigger GIT_COMMIT_VIOLATION and exit 3
+          set +e
+          VIOLATION_OUT="$(MOCK_COMMIT=1 CODEX_BIN="$MOCK_BIN" ./scripts/run-codex.sh --mode execute --work-dir "$REPO" \
+            --task-file "$REPO/.codex-tasks/task.md" \
+            --summary-file "$REPO/.codex-tasks/bad-summary.md" 2>&1)"
+          VIOLATION_RC=$?
+          set -e
+          test "$VIOLATION_RC" -eq 3
+          echo "$VIOLATION_OUT" | grep -q "GIT_COMMIT_VIOLATION=true"
+
+          echo "All Unix guard and end-to-end mock tests passed."
+
+  validate-windows:
+    name: Validate (windows-latest)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Parse run-codex.ps1 in both PowerShell 5.1 and PowerShell 7
+        shell: pwsh
+        run: |
+          $scriptPath = (Resolve-Path "scripts\run-codex.ps1").Path
+          $checkCode = @"
+          `$tokens = `$null
+          `$errors = `$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile('$scriptPath', [ref]`$tokens, [ref]`$errors)
+          if (`$errors.Count -gt 0) {
+              `$errors | ForEach-Object { Write-Error `$_.Message }
+              exit 1
+          }
+          Write-Output "AST parse OK on PS `$(`$PSVersionTable.PSVersion)"
+          "@
+          powershell -NoProfile -Command $checkCode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -Command $checkCode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+              Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -ErrorAction Stop
+          }
+          $results = Invoke-ScriptAnalyzer -Path "scripts\run-codex.ps1" -Severity Error, Warning
+          if ($results) {
+              $results | Format-Table -AutoSize
+              exit 1
+          }
+          Write-Output "PSScriptAnalyzer passed with zero errors/warnings."
+
+      - name: Validate SKILL.md frontmatter & repo assets
+        shell: pwsh
+        run: |
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          $skill = [System.IO.File]::ReadAllText((Resolve-Path "SKILL.md").Path, $utf8)
+          if (-not $skill.StartsWith("---`n") -and -not $skill.StartsWith("---`r`n")) {
+              throw "SKILL.md missing YAML frontmatter"
+          }
+          foreach ($rel in @(
+              "scripts\run-codex.sh",
+              "scripts\run-codex.ps1",
+              "resources\plan-task.md",
+              "resources\execute-task.md",
+              "resources\review-task.md",
+              "README.md",
+              "LICENSE",
+              ".gitattributes"
+          )) {
+              if (-not (Test-Path -LiteralPath $rel -PathType Leaf)) {
+                  throw "Missing required file: $rel"
+              }
+          }
+          Write-Output "Skill structure and frontmatter valid on Windows."
+
+      - name: Test run-codex.ps1 guards & mock .cmd end-to-end (PS 5.1 & PS 7)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $scriptPath = (Resolve-Path "scripts\run-codex.ps1").Path
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+          foreach ($hostExe in @("powershell", "pwsh")) {
+              Write-Output "=== Testing with $hostExe ==="
+
+              $ErrorActionPreference = "Continue"
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Help *> $null
+              if ($LASTEXITCODE -ne 0) { throw "$hostExe -Help failed" }
+
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath *> $null
+              if ($LASTEXITCODE -eq 0) { throw "$hostExe expected failure on missing args" }
+
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Mode invalid -WorkDir $env:TEMP -TaskFile "$env:TEMP\a" -SummaryFile "$env:TEMP\b" *> $null
+              if ($LASTEXITCODE -eq 0) { throw "$hostExe expected failure on invalid mode" }
+
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Mode execute -Sandbox danger-full-access -WorkDir $env:TEMP -TaskFile "$env:TEMP\a" -SummaryFile "$env:TEMP\b" *> $null
+              if ($LASTEXITCODE -eq 0) { throw "$hostExe expected failure on danger-full-access" }
+
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Mode review -ResumeLast -WorkDir $env:TEMP -TaskFile "$env:TEMP\a" -SummaryFile "$env:TEMP\b" *> $null
+              if ($LASTEXITCODE -eq 0) { throw "$hostExe expected failure on -ResumeLast in review" }
+
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Mode plan -Ephemeral -Persist -WorkDir $env:TEMP -TaskFile "$env:TEMP\a" -SummaryFile "$env:TEMP\b" *> $null
+              if ($LASTEXITCODE -eq 0) { throw "$hostExe expected failure on -Ephemeral + -Persist" }
+              $ErrorActionPreference = "Stop"
+
+              # End-to-end mock codex.cmd test (including spaces in path & UTF-8 Chinese stdin)
+              $tmpRoot = Join-Path $env:TEMP ("codex-ci-" + [Guid]::NewGuid().ToString("N"))
+              $mockDir = Join-Path $tmpRoot "mock bin"
+              $repoDir = Join-Path $tmpRoot "test repo"
+              New-Item -ItemType Directory -Path $mockDir, (Join-Path $repoDir ".codex-tasks") -Force | Out-Null
+
+              $mockPy = Join-Path $mockDir "mock_codex.py"
+              $mockCmd = Join-Path $mockDir "codex.cmd"
+
+              $mockPyCode = @'
+          import os, subprocess, sys
+          if len(sys.argv) > 1 and sys.argv[1] == "--version":
+              print("codex-cli 0.172.0")
+              sys.exit(0)
+          out_path = ""
+          work_dir = "."
+          i = 1
+          while i < len(sys.argv):
+              if sys.argv[i] == "-o" and i + 1 < len(sys.argv):
+                  out_path = sys.argv[i + 1]; i += 2
+              elif sys.argv[i] == "-C" and i + 1 < len(sys.argv):
+                  work_dir = sys.argv[i + 1]; i += 2
+              else:
+                  i += 1
+          prompt = sys.stdin.buffer.read().decode("utf-8")
+          print("session id: 11111111-2222-3333-4444-555555555555")
+          if os.environ.get("MOCK_COMMIT") == "1":
+              with open(os.path.join(work_dir, "rogue.txt"), "w", encoding="utf-8") as f:
+                  f.write("rogue\n")
+              subprocess.check_call(["git", "-C", work_dir, "add", "rogue.txt"])
+              subprocess.check_call(["git", "-C", work_dir, "commit", "-m", "rogue"], stdout=subprocess.DEVNULL)
+          with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+              f.write("Mock summary OK: " + prompt)
+          '@
+              [System.IO.File]::WriteAllText($mockPy, $mockPyCode, $utf8NoBom)
+
+              [System.IO.File]::WriteAllText($mockCmd, "@echo off`r`npython `"%~dp0mock_codex.py`" %*`r`n", $utf8NoBom)
+
+              git -C $repoDir init -b main | Out-Null
+              git -C $repoDir config user.email "ci@test.local"
+              git -C $repoDir config user.name "CI"
+              [System.IO.File]::WriteAllText((Join-Path $repoDir "a.txt"), "hello`n", $utf8NoBom)
+              git -C $repoDir add a.txt
+              git -C $repoDir commit -m "init" | Out-Null
+
+              $taskPath = Join-Path $repoDir ".codex-tasks\task.md"
+              $summaryPath = Join-Path $repoDir ".codex-tasks\out-summary.md"
+              $cnText = "UTF-8 Chinese check: " + [char]0x4E2D + [char]0x6587 + [char]0x4EFB + [char]0x52A1 + [char]0x5355
+              [System.IO.File]::WriteAllText($taskPath, $cnText, $utf8NoBom)
+
+              $env:CODEX_BIN = $mockCmd
+              $env:MOCK_COMMIT = "0"
+              $outLines = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
+                  -Mode plan -WorkDir $repoDir -TaskFile $taskPath -SummaryFile $summaryPath
+              $rc = $LASTEXITCODE
+              $outJoined = ($outLines -join "`n")
+              Write-Output $outJoined
+              if ($rc -ne 0) { throw "$hostExe plan run failed with $rc" }
+              if ($outJoined -notmatch "STATUS=OK") { throw "$hostExe missing STATUS=OK" }
+              if ($outJoined -notmatch "SESSION_ID=11111111-2222-3333-4444-555555555555") { throw "$hostExe missing SESSION_ID" }
+              if ($outJoined -notmatch "GIT_HEAD_UNCHANGED=true") { throw "$hostExe missing GIT_HEAD_UNCHANGED=true" }
+
+              $summaryText = [System.IO.File]::ReadAllText($summaryPath, $utf8NoBom)
+              if (-not $summaryText.Contains($cnText)) { throw "$hostExe UTF-8 Chinese text corrupted: $summaryText" }
+
+              $excludeLines = [System.IO.File]::ReadAllLines((Join-Path $repoDir ".git\info\exclude"), $utf8NoBom)
+              if ($excludeLines -notcontains ".codex-tasks/") { throw "$hostExe missing .codex-tasks/ in info/exclude" }
+
+              $gitStat = (git -C $repoDir status --short)
+              if (-not [string]::IsNullOrWhiteSpace($gitStat)) { throw "$hostExe unexpected git status: $gitStat" }
+
+              # Rogue commit check must exit 3
+              $env:MOCK_COMMIT = "1"
+              $badSummary = Join-Path $repoDir ".codex-tasks\bad-summary.md"
+              $prevEap = $ErrorActionPreference
+              $ErrorActionPreference = "Continue"
+              $badOut = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
+                  -Mode execute -WorkDir $repoDir -TaskFile $taskPath -SummaryFile $badSummary 2>&1
+              $badRc = $LASTEXITCODE
+              $ErrorActionPreference = $prevEap
+              if ($badRc -ne 3) { throw "$hostExe expected exit code 3 on rogue commit, got $badRc" }
+              if (($badOut -join "`n") -notmatch "GIT_COMMIT_VIOLATION=true") { throw "$hostExe missing GIT_COMMIT_VIOLATION=true" }
+
+              Remove-Item -LiteralPath $tmpRoot -Recurse -Force
+              Remove-Item Env:CODEX_BIN -ErrorAction SilentlyContinue
+              Remove-Item Env:MOCK_COMMIT -ErrorAction SilentlyContinue
+          }
+
+          Write-Output "All Windows PS 5.1 & PS 7 tests passed."
