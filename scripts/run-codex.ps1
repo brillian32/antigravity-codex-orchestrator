@@ -57,16 +57,36 @@ Options:
     Write-Stderr $usageText
 }
 
+function Resolve-FullPath {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$BaseDir
+    )
+    if ([System.IO.Path]::IsPathRooted($Path)) {
+        return [System.IO.Path]::GetFullPath($Path)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $BaseDir $Path))
+}
+
 function Format-ProcessArgument {
     param(
         [Parameter(Mandatory = $true)]
         [AllowEmptyString()]
-        [string]$Value
+        [string]$Value,
+        [switch]$ForCmd
     )
+    if ($Value -match '[\r\n\0]') {
+        throw "Disallowed control character in process argument."
+    }
     if ($Value.Length -eq 0) {
         return '""'
     }
-    if ($Value -notmatch '[\s"]') {
+    $needsQuote = if ($ForCmd) {
+        $Value -match '[\s"&|<>^()%!,;=]'
+    } else {
+        $Value -match '[\s"]'
+    }
+    if (-not $needsQuote) {
         return $Value
     }
     $sb = New-Object System.Text.StringBuilder
@@ -80,6 +100,12 @@ function Format-ProcessArgument {
             [void]$sb.Append('\', ($backslashes * 2) + 1)
             [void]$sb.Append('"')
             $backslashes = 0
+        } elseif ($ForCmd -and $ch -eq '%') {
+            if ($backslashes -gt 0) {
+                [void]$sb.Append('\', $backslashes)
+                $backslashes = 0
+            }
+            [void]$sb.Append('"^%"')
         } else {
             if ($backslashes -gt 0) {
                 [void]$sb.Append('\', $backslashes)
@@ -115,16 +141,21 @@ function Invoke-NativeCapture {
         $psi.WorkingDirectory = $WorkingDirectory
     }
 
+    $isCmdShim = ($FilePath -match '\.(cmd|bat)$')
     $escapedArgs = @()
     foreach ($arg in $ArgumentList) {
-        $escapedArgs += (Format-ProcessArgument -Value $arg)
+        if ($isCmdShim) {
+            $escapedArgs += (Format-ProcessArgument -Value $arg -ForCmd)
+        } else {
+            $escapedArgs += (Format-ProcessArgument -Value $arg)
+        }
     }
     $joinedArgs = $escapedArgs -join " "
 
-    if ($FilePath -match '\.(cmd|bat)$') {
+    if ($isCmdShim) {
         $comspec = if ($env:ComSpec) { $env:ComSpec } else { "cmd.exe" }
         $psi.FileName = $comspec
-        $quotedTarget = Format-ProcessArgument -Value $FilePath
+        $quotedTarget = Format-ProcessArgument -Value $FilePath -ForCmd
         if ([string]::IsNullOrEmpty($joinedArgs)) {
             $psi.Arguments = "/d /s /c `"$quotedTarget`""
         } else {
@@ -323,27 +354,42 @@ if (($ResumeLast -or -not [string]::IsNullOrEmpty($SessionId)) -and $Mode -ne "e
     exit 2
 }
 
+# Validate identifier-like options against safe character sets
+if (-not [string]::IsNullOrEmpty($ReasoningEffort) -and $ReasoningEffort -notmatch '^[A-Za-z0-9_-]+$') {
+    Write-Stderr "[CODEX-ORCHESTRATOR] Invalid -ReasoningEffort '$ReasoningEffort'."
+    exit 2
+}
+if (-not [string]::IsNullOrEmpty($Model) -and $Model -notmatch '^[A-Za-z0-9._:/-]+$') {
+    Write-Stderr "[CODEX-ORCHESTRATOR] Invalid -Model '$Model'."
+    exit 2
+}
+if (-not [string]::IsNullOrEmpty($SessionId) -and $SessionId -notmatch '^[A-Za-z0-9._-]+$') {
+    Write-Stderr "[CODEX-ORCHESTRATOR] Invalid -SessionId '$SessionId'."
+    exit 2
+}
+
+$callerDir = (Get-Location).Path
+
+$WorkDir = Resolve-FullPath -Path $WorkDir -BaseDir $callerDir
 if (-not (Test-Path -LiteralPath $WorkDir -PathType Container)) {
     Write-Stderr "[CODEX-ORCHESTRATOR] Work directory does not exist: $WorkDir"
     exit 2
 }
-$WorkDir = (Resolve-Path -LiteralPath $WorkDir).Path
 
+$TaskFile = Resolve-FullPath -Path $TaskFile -BaseDir $callerDir
 if (-not (Test-Path -LiteralPath $TaskFile -PathType Leaf)) {
     Write-Stderr "[CODEX-ORCHESTRATOR] Task file missing: $TaskFile"
     exit 2
 }
-$TaskFile = (Resolve-Path -LiteralPath $TaskFile).Path
 $taskItem = Get-Item -LiteralPath $TaskFile
 if ($taskItem.Length -le 0) {
     Write-Stderr "[CODEX-ORCHESTRATOR] Task file is empty: $TaskFile"
     exit 2
 }
 
-$codexBin = Resolve-CodexBinary
-$codexVersion = (Get-CodexVersionInfo -BinaryPath $codexBin).Version
+$SummaryFile = Resolve-FullPath -Path $SummaryFile -BaseDir $callerDir
 
-# Derive default trace log path beside summary file
+# Derive default trace log path beside normalized summary file
 if ([string]::IsNullOrEmpty($TraceFile)) {
     if ($SummaryFile.EndsWith("-summary.md", [System.StringComparison]::OrdinalIgnoreCase)) {
         $TraceFile = $SummaryFile.Substring(0, $SummaryFile.Length - "-summary.md".Length) + "-trace.log"
@@ -352,7 +398,19 @@ if ([string]::IsNullOrEmpty($TraceFile)) {
     } else {
         $TraceFile = "$SummaryFile.trace.log"
     }
+} else {
+    $TraceFile = Resolve-FullPath -Path $TraceFile -BaseDir $callerDir
 }
+
+$normImages = New-Object System.Collections.Generic.List[string]
+foreach ($img in $Image) {
+    if (-not [string]::IsNullOrEmpty($img)) {
+        [void]$normImages.Add((Resolve-FullPath -Path $img -BaseDir $callerDir))
+    }
+}
+
+$codexBin = Resolve-CodexBinary
+$codexVersion = (Get-CodexVersionInfo -BinaryPath $codexBin).Version
 
 $summaryParent = Split-Path -Path $SummaryFile -Parent
 $traceParent = Split-Path -Path $TraceFile -Parent
@@ -385,23 +443,24 @@ if ($null -ne $gitCmd) {
             if (-not [System.IO.Path]::IsPathRooted($gitCommonDir)) {
                 $gitCommonDir = Join-Path $WorkDir $gitCommonDir
             }
-            $excludeFile = Join-Path $gitCommonDir "info\exclude"
-            $excludeDir = Split-Path -Path $excludeFile -Parent
-            if (Test-Path -LiteralPath $excludeDir -PathType Container) {
-                if (-not (Test-Path -LiteralPath $excludeFile -PathType Leaf)) {
-                    [System.IO.File]::WriteAllText($excludeFile, "", $utf8NoBom)
+            $excludeDir = Join-Path $gitCommonDir "info"
+            $excludeFile = Join-Path $excludeDir "exclude"
+            if (-not (Test-Path -LiteralPath $excludeDir -PathType Container)) {
+                [void](New-Item -ItemType Directory -Path $excludeDir -Force)
+            }
+            if (-not (Test-Path -LiteralPath $excludeFile -PathType Leaf)) {
+                [System.IO.File]::WriteAllText($excludeFile, "", $utf8NoBom)
+            }
+            $existingLines = [System.IO.File]::ReadAllLines($excludeFile, $utf8NoBom)
+            $hasEntry = $false
+            foreach ($line in $existingLines) {
+                if ($line -eq ".codex-tasks/") {
+                    $hasEntry = $true
+                    break
                 }
-                $existingLines = [System.IO.File]::ReadAllLines($excludeFile, $utf8NoBom)
-                $hasEntry = $false
-                foreach ($line in $existingLines) {
-                    if ($line -eq ".codex-tasks/") {
-                        $hasEntry = $true
-                        break
-                    }
-                }
-                if (-not $hasEntry) {
-                    [System.IO.File]::AppendAllText($excludeFile, "`n# Antigravity codex-orchestrator task artifacts`n.codex-tasks/`n", $utf8NoBom)
-                }
+            }
+            if (-not $hasEntry) {
+                [System.IO.File]::AppendAllText($excludeFile, "`n# Antigravity codex-orchestrator task artifacts`n.codex-tasks/`n", $utf8NoBom)
             }
         }
         $headRes = Invoke-NativeCapture -FilePath $gitCmd.Source -ArgumentList @("-C", $WorkDir, "rev-parse", "--verify", "HEAD")
@@ -450,11 +509,9 @@ if (-not [string]::IsNullOrEmpty($ReasoningEffort)) {
         [void]$codexArgs.Add("model_reasoning_effort=`"$ReasoningEffort`"")
     }
 }
-foreach ($img in $Image) {
-    if (-not [string]::IsNullOrEmpty($img)) {
-        [void]$codexArgs.Add("-i")
-        [void]$codexArgs.Add($img)
-    }
+foreach ($img in $normImages) {
+    [void]$codexArgs.Add("-i")
+    [void]$codexArgs.Add($img)
 }
 [void]$codexArgs.Add("-o")
 [void]$codexArgs.Add($SummaryFile)
@@ -539,10 +596,12 @@ $effortLabel = if ([string]::IsNullOrEmpty($ReasoningEffort)) { "(default)" } el
 
 # Emit compact status block ONLY (protect main agent's context window)
 Write-Output "[CODEX-ORCHESTRATOR]"
-if ($exitCode -eq 0 -and $gitCommitViolation -eq "false") {
-    Write-Output "STATUS=OK (exit=0, elapsed=${elapsed}s)"
-} elseif ($gitCommitViolation -eq "true") {
+if ($gitCommitViolation -eq "true") {
     Write-Output "STATUS=GIT_COMMIT_VIOLATION (exit=${exitCode}, elapsed=${elapsed}s)"
+} elseif ($exitCode -eq 0 -and $summaryExists -eq 1) {
+    Write-Output "STATUS=OK (exit=0, elapsed=${elapsed}s)"
+} elseif ($exitCode -eq 0 -and $summaryExists -eq 0) {
+    Write-Output "STATUS=MISSING_SUMMARY (exit=0, elapsed=${elapsed}s)"
 } else {
     Write-Output "STATUS=FAILED (exit=${exitCode}, elapsed=${elapsed}s)"
 }

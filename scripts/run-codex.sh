@@ -45,22 +45,49 @@ Options:
 EOF
 }
 
+require_value() {
+  if [[ "$2" -lt 2 || -z "${3:-}" ]]; then
+    echo "[CODEX-ORCHESTRATOR] Option $1 requires a non-empty value." >&2
+    exit 2
+  fi
+}
+
+to_abs_path() {
+  local p="$1"
+  if [[ "$p" == /* ]]; then
+    printf '%s\n' "$p"
+  else
+    printf '%s/%s\n' "$CALLER_PWD" "${p#./}"
+  fi
+}
+
+count_lines() {
+  local f="$1"
+  if [[ ! -s "$f" ]]; then
+    echo "0"
+  else
+    awk 'END { print NR }' "$f"
+  fi
+}
+
+CALLER_PWD="$(pwd -P)"
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mode) MODE="${2:-}"; shift 2 ;;
-    --work-dir) WORK_DIR="${2:-}"; shift 2 ;;
-    --task-file) TASK_FILE="${2:-}"; shift 2 ;;
-    --summary-file) SUMMARY_FILE="${2:-}"; shift 2 ;;
-    --trace-file) TRACE_FILE="${2:-}"; shift 2 ;;
-    --sandbox) SANDBOX="${2:-}"; shift 2 ;;
-    --model) MODEL="${2:-}"; shift 2 ;;
-    --reasoning-effort) REASONING_EFFORT="${2:-}"; shift 2 ;;
+    --mode) require_value "$1" $# "${2:-}"; MODE="$2"; shift 2 ;;
+    --work-dir) require_value "$1" $# "${2:-}"; WORK_DIR="$2"; shift 2 ;;
+    --task-file) require_value "$1" $# "${2:-}"; TASK_FILE="$2"; shift 2 ;;
+    --summary-file) require_value "$1" $# "${2:-}"; SUMMARY_FILE="$2"; shift 2 ;;
+    --trace-file) require_value "$1" $# "${2:-}"; TRACE_FILE="$2"; shift 2 ;;
+    --sandbox) require_value "$1" $# "${2:-}"; SANDBOX="$2"; shift 2 ;;
+    --model) require_value "$1" $# "${2:-}"; MODEL="$2"; shift 2 ;;
+    --reasoning-effort) require_value "$1" $# "${2:-}"; REASONING_EFFORT="$2"; shift 2 ;;
     --resume-last) RESUME_LAST=1; shift ;;
-    --session-id) SESSION_ID="${2:-}"; shift 2 ;;
+    --session-id) require_value "$1" $# "${2:-}"; SESSION_ID="$2"; shift 2 ;;
     --skip-git-check) SKIP_GIT_CHECK=1; shift ;;
     --ephemeral) EPHEMERAL_SET=1; shift ;;
     --persist) PERSIST_SET=1; shift ;;
-    --image) IMAGES+=("${2:-}"); shift 2 ;;
+    --image) require_value "$1" $# "${2:-}"; IMAGES+=("$2"); shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *)
       echo "[CODEX-ORCHESTRATOR] Unknown option: $1" >&2
@@ -126,14 +153,52 @@ if [[ ( "$RESUME_LAST" -eq 1 || -n "$SESSION_ID" ) && "$MODE" != "execute" ]]; t
   exit 2
 fi
 
+# Validate identifier-like options against safe character sets
+if [[ -n "$REASONING_EFFORT" && ! "$REASONING_EFFORT" =~ ^[A-Za-z0-9_-]+$ ]]; then
+  echo "[CODEX-ORCHESTRATOR] Invalid --reasoning-effort '$REASONING_EFFORT'." >&2
+  exit 2
+fi
+if [[ -n "$MODEL" && ! "$MODEL" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+  echo "[CODEX-ORCHESTRATOR] Invalid --model '$MODEL'." >&2
+  exit 2
+fi
+if [[ -n "$SESSION_ID" && ! "$SESSION_ID" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "[CODEX-ORCHESTRATOR] Invalid --session-id '$SESSION_ID'." >&2
+  exit 2
+fi
+
 if [[ ! -d "$WORK_DIR" ]]; then
   echo "[CODEX-ORCHESTRATOR] Work directory does not exist: $WORK_DIR" >&2
   exit 2
 fi
+WORK_DIR="$(cd "$WORK_DIR" && pwd -P)"
 
+TASK_FILE="$(to_abs_path "$TASK_FILE")"
 if [[ ! -s "$TASK_FILE" ]]; then
   echo "[CODEX-ORCHESTRATOR] Task file missing or empty: $TASK_FILE" >&2
   exit 2
+fi
+
+SUMMARY_FILE="$(to_abs_path "$SUMMARY_FILE")"
+
+# Derive default trace log path beside normalized summary file
+if [[ -z "$TRACE_FILE" ]]; then
+  if [[ "$SUMMARY_FILE" == *-summary.md ]]; then
+    TRACE_FILE="${SUMMARY_FILE%-summary.md}-trace.log"
+  elif [[ "$SUMMARY_FILE" == *.md ]]; then
+    TRACE_FILE="${SUMMARY_FILE%.md}-trace.log"
+  else
+    TRACE_FILE="${SUMMARY_FILE}.trace.log"
+  fi
+else
+  TRACE_FILE="$(to_abs_path "$TRACE_FILE")"
+fi
+
+NORM_IMAGES=()
+if [[ ${#IMAGES[@]} -gt 0 ]]; then
+  for img in "${IMAGES[@]}"; do
+    NORM_IMAGES+=("$(to_abs_path "$img")")
+  done
 fi
 
 # Locate newest available codex executable (honors explicit CODEX_BIN override)
@@ -197,17 +262,6 @@ resolve_codex_bin() {
 CODEX_BIN="$(resolve_codex_bin)"
 CODEX_VERSION="$("$CODEX_BIN" --version 2>/dev/null | head -n1 || echo "unknown")"
 
-# Derive default trace log path beside summary file
-if [[ -z "$TRACE_FILE" ]]; then
-  if [[ "$SUMMARY_FILE" == *-summary.md ]]; then
-    TRACE_FILE="${SUMMARY_FILE%-summary.md}-trace.log"
-  elif [[ "$SUMMARY_FILE" == *.md ]]; then
-    TRACE_FILE="${SUMMARY_FILE%.md}-trace.log"
-  else
-    TRACE_FILE="${SUMMARY_FILE}.trace.log"
-  fi
-fi
-
 mkdir -p "$(dirname "$SUMMARY_FILE")" "$(dirname "$TRACE_FILE")"
 rm -f "$SUMMARY_FILE" "$TRACE_FILE"
 
@@ -222,11 +276,10 @@ if command -v git >/dev/null 2>&1 && git -C "$WORK_DIR" rev-parse --is-inside-wo
       GIT_COMMON_DIR="$WORK_DIR/$GIT_COMMON_DIR"
     fi
     EXCLUDE_FILE="$GIT_COMMON_DIR/info/exclude"
-    if [[ -d "$(dirname "$EXCLUDE_FILE")" ]]; then
-      touch "$EXCLUDE_FILE"
-      if ! grep -qxF ".codex-tasks/" "$EXCLUDE_FILE" 2>/dev/null; then
-        printf "\n# Antigravity codex-orchestrator task artifacts\n.codex-tasks/\n" >> "$EXCLUDE_FILE"
-      fi
+    mkdir -p "$(dirname "$EXCLUDE_FILE")"
+    touch "$EXCLUDE_FILE"
+    if ! grep -qxF ".codex-tasks/" "$EXCLUDE_FILE" 2>/dev/null; then
+      printf "\n# Antigravity codex-orchestrator task artifacts\n.codex-tasks/\n" >> "$EXCLUDE_FILE"
     fi
   fi
   HEAD_BEFORE="$(git -C "$WORK_DIR" rev-parse --verify HEAD 2>/dev/null || echo "NO_COMMITS")"
@@ -245,48 +298,29 @@ if [[ "$RESUME_LAST" -eq 1 || -n "$SESSION_ID" ]]; then
   if [[ "$RESUME_LAST" -eq 1 ]]; then
     ARGS+=("--last")
   fi
-  if [[ "$SKIP_GIT_CHECK" -eq 1 ]]; then
-    ARGS+=("--skip-git-repo-check")
-  fi
-  if [[ "$EPHEMERAL" -eq 1 ]]; then
-    ARGS+=("--ephemeral")
-  fi
-  if [[ -n "$MODEL" ]]; then
-    ARGS+=("-m" "$MODEL")
-  fi
-  if [[ -n "$REASONING_EFFORT" ]]; then
-    ARGS+=("-c" "model_reasoning_effort=\"$REASONING_EFFORT\"")
-  fi
-  if [[ ${#IMAGES[@]} -gt 0 ]]; then
-    for img in "${IMAGES[@]}"; do
-      ARGS+=("-i" "$img")
-    done
-  fi
-  ARGS+=("-o" "$SUMMARY_FILE")
-  if [[ -n "$SESSION_ID" ]]; then
-    ARGS+=("$SESSION_ID")
-  fi
-  ARGS+=("-")
-else
-  if [[ "$SKIP_GIT_CHECK" -eq 1 ]]; then
-    ARGS+=("--skip-git-repo-check")
-  fi
-  if [[ "$EPHEMERAL" -eq 1 ]]; then
-    ARGS+=("--ephemeral")
-  fi
-  if [[ -n "$MODEL" ]]; then
-    ARGS+=("-m" "$MODEL")
-  fi
-  if [[ -n "$REASONING_EFFORT" ]]; then
-    ARGS+=("-c" "model_reasoning_effort=\"$REASONING_EFFORT\"")
-  fi
-  if [[ ${#IMAGES[@]} -gt 0 ]]; then
-    for img in "${IMAGES[@]}"; do
-      ARGS+=("-i" "$img")
-    done
-  fi
-  ARGS+=("-o" "$SUMMARY_FILE" "-")
 fi
+if [[ "$SKIP_GIT_CHECK" -eq 1 ]]; then
+  ARGS+=("--skip-git-repo-check")
+fi
+if [[ "$EPHEMERAL" -eq 1 ]]; then
+  ARGS+=("--ephemeral")
+fi
+if [[ -n "$MODEL" ]]; then
+  ARGS+=("-m" "$MODEL")
+fi
+if [[ -n "$REASONING_EFFORT" ]]; then
+  ARGS+=("-c" "model_reasoning_effort=\"$REASONING_EFFORT\"")
+fi
+if [[ ${#NORM_IMAGES[@]} -gt 0 ]]; then
+  for img in "${NORM_IMAGES[@]}"; do
+    ARGS+=("-i" "$img")
+  done
+fi
+ARGS+=("-o" "$SUMMARY_FILE")
+if [[ -n "$SESSION_ID" ]]; then
+  ARGS+=("$SESSION_ID")
+fi
+ARGS+=("-")
 
 START_TS="$(date +%s)"
 set +e
@@ -305,20 +339,20 @@ if [[ -z "$CAPTURED_SESSION_ID" ]]; then
   CAPTURED_SESSION_ID="n/a"
 fi
 
-# Compute summary & trace stats
+# Compute summary & trace stats (line count matches ReadAllLines across Unix/Windows)
 SUMMARY_EXISTS=0
 SUMMARY_LINES=0
 SUMMARY_BYTES=0
 if [[ -s "$SUMMARY_FILE" ]]; then
   SUMMARY_EXISTS=1
-  SUMMARY_LINES="$(wc -l < "$SUMMARY_FILE" | tr -d ' ')"
+  SUMMARY_LINES="$(count_lines "$SUMMARY_FILE")"
   SUMMARY_BYTES="$(wc -c < "$SUMMARY_FILE" | tr -d ' ')"
 fi
 
 TRACE_LINES=0
 TRACE_BYTES=0
 if [[ -f "$TRACE_FILE" ]]; then
-  TRACE_LINES="$(wc -l < "$TRACE_FILE" | tr -d ' ')"
+  TRACE_LINES="$(count_lines "$TRACE_FILE")"
   TRACE_BYTES="$(wc -c < "$TRACE_FILE" | tr -d ' ')"
 fi
 
@@ -334,15 +368,17 @@ if [[ "$IS_GIT_REPO" -eq 1 ]]; then
     GIT_HEAD_UNCHANGED="false"
     GIT_COMMIT_VIOLATION="true"
   fi
-  GIT_CHANGED_FILES="$(git -C "$WORK_DIR" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  GIT_CHANGED_FILES="$(git -C "$WORK_DIR" status --porcelain 2>/dev/null | awk 'END { print NR }')"
 fi
 
 # Emit compact status block ONLY (protect main agent's context window)
 echo "[CODEX-ORCHESTRATOR]"
-if [[ "$EXIT_CODE" -eq 0 && "$GIT_COMMIT_VIOLATION" == "false" ]]; then
-  echo "STATUS=OK (exit=0, elapsed=${ELAPSED}s)"
-elif [[ "$GIT_COMMIT_VIOLATION" == "true" ]]; then
+if [[ "$GIT_COMMIT_VIOLATION" == "true" ]]; then
   echo "STATUS=GIT_COMMIT_VIOLATION (exit=${EXIT_CODE}, elapsed=${ELAPSED}s)"
+elif [[ "$EXIT_CODE" -eq 0 && "$SUMMARY_EXISTS" -eq 1 ]]; then
+  echo "STATUS=OK (exit=0, elapsed=${ELAPSED}s)"
+elif [[ "$EXIT_CODE" -eq 0 && "$SUMMARY_EXISTS" -eq 0 ]]; then
+  echo "STATUS=MISSING_SUMMARY (exit=0, elapsed=${ELAPSED}s)"
 else
   echo "STATUS=FAILED (exit=${EXIT_CODE}, elapsed=${ELAPSED}s)"
 fi

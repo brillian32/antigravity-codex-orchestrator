@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-01
+
+### Fixed
+- **Security / Windows `.cmd` argument hardening (`scripts/run-codex.ps1`)**: Properly quote `cmd.exe` metacharacters (`&`, `|`, `<`, `>`, `^`, `%`, `()`, `;`, `,`, `=`), reject control characters (`\r`, `\n`, `\0`), and validate `-Model`, `-ReasoningEffort`, and `-SessionId` against strict character allowlists in both `.ps1` and `.sh`.
+- **Relative path normalization (`scripts/run-codex.sh` & `scripts/run-codex.ps1`)**: Resolve `WorkDir`, `TaskFile`, `SummaryFile`, `TraceFile`, and `Image` paths relative to caller CWD before launching Codex inside `WorkDir`.
+- **Accurate status on missing summary**: Emit `STATUS=MISSING_SUMMARY` instead of `STATUS=OK` when Codex exits `0` without writing `-o`.
+- **Safe CLI parsing (`scripts/run-codex.sh`)**: Guard missing option values before `shift 2` and return a clear exit code `2` error.
+- **Git exclude robustness & line-count parity**: Auto-create `<git-common-dir>/info` if missing (using OS-agnostic `Join-Path` on PowerShell) and align Unix `SUMMARY_LINES` / `TRACE_LINES` counting with Windows `ReadAllLines`.
+
+### Changed
+- Tightened `SKILL.md` to reduce conversation context footprint (~45% smaller) while preserving all role constraints, two-tier retrieval rules, and cross-platform dispatch commands.
+- Expanded 3-OS CI tests to cover `cmd.exe` metacharacter paths (`R&D (v1)`), relative output paths, `--resume-last` / `--session-id` argument order, and missing-summary handling.
+
 ## [1.1.0] - 2026-12-01
 
 ### Added

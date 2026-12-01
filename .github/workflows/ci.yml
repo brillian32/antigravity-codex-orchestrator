@@ -75,15 +75,17 @@ jobs:
           set -euo pipefail
           ./scripts/run-codex.sh --help >/dev/null 2>&1
           ! ./scripts/run-codex.sh 2>/dev/null
+          ! ./scripts/run-codex.sh --mode 2>/dev/null
           ! ./scripts/run-codex.sh --mode invalid --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
           ! ./scripts/run-codex.sh --mode execute --sandbox danger-full-access --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
           ! ./scripts/run-codex.sh --mode review --resume-last --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
           ! ./scripts/run-codex.sh --mode plan --ephemeral --persist --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
+          ! ./scripts/run-codex.sh --mode plan --reasoning-effort "high&echo" --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
+          ! ./scripts/run-codex.sh --mode plan --model "gpt-6&bad" --work-dir /tmp --task-file /tmp/a --summary-file /tmp/b 2>/dev/null
 
-          TMP_DIR="$(mktemp -d)"
+          TMP_DIR="$(cd "$(mktemp -d)" && pwd -P)"
           trap 'rm -rf "$TMP_DIR"' EXIT
 
-          # Create mock codex CLI
           MOCK_BIN="$TMP_DIR/mock-codex"
           cat > "$MOCK_BIN" <<'MOCK'
           #!/usr/bin/env bash
@@ -92,6 +94,7 @@ jobs:
             echo "codex-cli 0.172.0"
             exit 0
           fi
+          RAW_ARGS="$*"
           OUT=""
           WORKDIR="."
           while [[ $# -gt 0 ]]; do
@@ -103,43 +106,72 @@ jobs:
           done
           PROMPT="$(cat)"
           echo "session id: 11111111-2222-3333-4444-555555555555"
-          echo "received prompt: $PROMPT"
+          echo "args: $RAW_ARGS"
           if [[ "${MOCK_COMMIT:-0}" == "1" ]]; then
             echo "rogue" > "$WORKDIR/rogue.txt"
             git -C "$WORKDIR" add rogue.txt
             git -C "$WORKDIR" commit -m "rogue commit" >/dev/null
           fi
-          printf 'Mock summary OK: %s\n' "$PROMPT" > "$OUT"
+          if [[ "${MOCK_SKIP_SUMMARY:-0}" != "1" ]]; then
+            printf 'Mock summary OK: %s' "$PROMPT" > "$OUT"
+          fi
           MOCK
           chmod +x "$MOCK_BIN"
 
-          # Init test git repo
-          REPO="$TMP_DIR/repo"
-          mkdir -p "$REPO/.codex-tasks"
+          # Init test git repo (special chars in path + remove .git/info to verify auto-mkdir)
+          REPO="$TMP_DIR/R&D (v1)"
+          CALLER_DIR="$TMP_DIR/caller"
+          mkdir -p "$REPO/.codex-tasks" "$CALLER_DIR"
           git -C "$REPO" init -b main >/dev/null
           git -C "$REPO" config user.email "ci@test.local"
           git -C "$REPO" config user.name "CI"
           echo "hello" > "$REPO/a.txt"
           git -C "$REPO" add a.txt && git -C "$REPO" commit -m "init" >/dev/null
-          printf '中文UTF-8任务单验证\n' > "$REPO/.codex-tasks/task.md"
+          rm -rf "$REPO/.git/info"
+          printf '中文UTF-8任务单验证' > "$CALLER_DIR/rel-task.md"
 
-          # 1. Normal plan run
-          OUT_TEXT="$(CODEX_BIN="$MOCK_BIN" ./scripts/run-codex.sh --mode plan --work-dir "$REPO" \
-            --task-file "$REPO/.codex-tasks/task.md" \
-            --summary-file "$REPO/.codex-tasks/out-summary.md")"
+          SCRIPT_ABS="$(pwd -P)/scripts/run-codex.sh"
+
+          # 1. Plan run from different CWD using relative paths + no-trailing-newline summary line count
+          OUT_TEXT="$(cd "$CALLER_DIR" && CODEX_BIN="$MOCK_BIN" "$SCRIPT_ABS" --mode plan \
+            --model gpt-6.2-sol --reasoning-effort high \
+            --work-dir "$REPO" \
+            --task-file "rel-task.md" \
+            --summary-file "rel-out/out-summary.md")"
           echo "$OUT_TEXT"
           echo "$OUT_TEXT" | grep -q "STATUS=OK"
           echo "$OUT_TEXT" | grep -q "SESSION_ID=11111111-2222-3333-4444-555555555555"
+          echo "$OUT_TEXT" | grep -q "exists=1, lines=1,"
           echo "$OUT_TEXT" | grep -q "GIT_HEAD_UNCHANGED=true"
-          grep -q "中文UTF-8任务单验证" "$REPO/.codex-tasks/out-summary.md"
+          grep -q "中文UTF-8任务单验证" "$CALLER_DIR/rel-out/out-summary.md"
           grep -qxF ".codex-tasks/" "$REPO/.git/info/exclude"
           test -z "$(git -C "$REPO" status --short)"
 
-          # 2. Rogue git commit must trigger GIT_COMMIT_VIOLATION and exit 3
+          # 2. Resume flag ordering (--resume-last and --session-id)
+          OUT_RESUME="$(CODEX_BIN="$MOCK_BIN" "$SCRIPT_ABS" --mode execute --resume-last \
+            --work-dir "$REPO" --task-file "$CALLER_DIR/rel-task.md" --summary-file "$REPO/.codex-tasks/r1-summary.md")"
+          echo "$OUT_RESUME" | grep -qF "STATUS=OK"
+          grep -qF "exec -C $REPO --sandbox workspace-write --color never resume --last" "$REPO/.codex-tasks/r1-trace.log"
+
+          OUT_SID="$(CODEX_BIN="$MOCK_BIN" "$SCRIPT_ABS" --mode execute --session-id "abc-123" \
+            --work-dir "$REPO" --task-file "$CALLER_DIR/rel-task.md" --summary-file "$REPO/.codex-tasks/r2-summary.md")"
+          echo "$OUT_SID" | grep -qF "STATUS=OK"
+          grep -qF "resume -o $REPO/.codex-tasks/r2-summary.md abc-123 -" "$REPO/.codex-tasks/r2-trace.log"
+
+          # 3. Missing summary file must report STATUS=MISSING_SUMMARY and exit 1 (NOT STATUS=OK)
           set +e
-          VIOLATION_OUT="$(MOCK_COMMIT=1 CODEX_BIN="$MOCK_BIN" ./scripts/run-codex.sh --mode execute --work-dir "$REPO" \
-            --task-file "$REPO/.codex-tasks/task.md" \
-            --summary-file "$REPO/.codex-tasks/bad-summary.md" 2>&1)"
+          MISS_OUT="$(MOCK_SKIP_SUMMARY=1 CODEX_BIN="$MOCK_BIN" "$SCRIPT_ABS" --mode plan \
+            --work-dir "$REPO" --task-file "$CALLER_DIR/rel-task.md" --summary-file "$REPO/.codex-tasks/miss-summary.md" 2>&1)"
+          MISS_RC=$?
+          set -e
+          test "$MISS_RC" -eq 1
+          echo "$MISS_OUT" | grep -q "STATUS=MISSING_SUMMARY"
+          ! echo "$MISS_OUT" | grep -q "STATUS=OK"
+
+          # 4. Rogue git commit must trigger GIT_COMMIT_VIOLATION and exit 3
+          set +e
+          VIOLATION_OUT="$(MOCK_COMMIT=1 CODEX_BIN="$MOCK_BIN" "$SCRIPT_ABS" --mode execute \
+            --work-dir "$REPO" --task-file "$CALLER_DIR/rel-task.md" --summary-file "$REPO/.codex-tasks/bad-summary.md" 2>&1)"
           VIOLATION_RC=$?
           set -e
           test "$VIOLATION_RC" -eq 3
@@ -239,13 +271,20 @@ jobs:
 
               & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Mode plan -Ephemeral -Persist -WorkDir $env:TEMP -TaskFile "$env:TEMP\a" -SummaryFile "$env:TEMP\b" *> $null
               if ($LASTEXITCODE -eq 0) { throw "$hostExe expected failure on -Ephemeral + -Persist" }
+
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Mode plan -ReasoningEffort "high&calc" -WorkDir $env:TEMP -TaskFile "$env:TEMP\a" -SummaryFile "$env:TEMP\b" *> $null
+              if ($LASTEXITCODE -eq 0) { throw "$hostExe expected failure on unsafe -ReasoningEffort" }
+
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Mode plan -Model "gpt-6&bad" -WorkDir $env:TEMP -TaskFile "$env:TEMP\a" -SummaryFile "$env:TEMP\b" *> $null
+              if ($LASTEXITCODE -eq 0) { throw "$hostExe expected failure on unsafe -Model" }
               $ErrorActionPreference = "Stop"
 
-              # End-to-end mock codex.cmd test (including spaces in path & UTF-8 Chinese stdin)
+              # End-to-end mock codex.cmd test (cmd.exe metacharacters '&', '()', spaces, relative paths, UTF-8 Chinese)
               $tmpRoot = Join-Path $env:TEMP ("codex-ci-" + [Guid]::NewGuid().ToString("N"))
               $mockDir = Join-Path $tmpRoot "mock bin"
-              $repoDir = Join-Path $tmpRoot "test repo"
-              New-Item -ItemType Directory -Path $mockDir, (Join-Path $repoDir ".codex-tasks") -Force | Out-Null
+              $repoDir = Join-Path $tmpRoot "R&D (v1)"
+              $callerDir = Join-Path $tmpRoot "caller"
+              New-Item -ItemType Directory -Path $mockDir, (Join-Path $repoDir ".codex-tasks"), $callerDir -Force | Out-Null
 
               $mockPy = Join-Path $mockDir "mock_codex.py"
               $mockCmd = Join-Path $mockDir "codex.cmd"
@@ -267,16 +306,17 @@ jobs:
                   i += 1
           prompt = sys.stdin.buffer.read().decode("utf-8")
           print("session id: 11111111-2222-3333-4444-555555555555")
+          print("args: " + " ".join(sys.argv[1:]))
           if os.environ.get("MOCK_COMMIT") == "1":
               with open(os.path.join(work_dir, "rogue.txt"), "w", encoding="utf-8") as f:
                   f.write("rogue\n")
               subprocess.check_call(["git", "-C", work_dir, "add", "rogue.txt"])
               subprocess.check_call(["git", "-C", work_dir, "commit", "-m", "rogue"], stdout=subprocess.DEVNULL)
-          with open(out_path, "w", encoding="utf-8", newline="\n") as f:
-              f.write("Mock summary OK: " + prompt)
+          if os.environ.get("MOCK_SKIP_SUMMARY") != "1":
+              with open(out_path, "w", encoding="utf-8", newline="\n") as f:
+                  f.write("Mock summary OK: " + prompt)
           '@
               [System.IO.File]::WriteAllText($mockPy, $mockPyCode, $utf8NoBom)
-
               [System.IO.File]::WriteAllText($mockCmd, "@echo off`r`npython `"%~dp0mock_codex.py`" %*`r`n", $utf8NoBom)
 
               git -C $repoDir init -b main | Out-Null
@@ -285,27 +325,38 @@ jobs:
               [System.IO.File]::WriteAllText((Join-Path $repoDir "a.txt"), "hello`n", $utf8NoBom)
               git -C $repoDir add a.txt
               git -C $repoDir commit -m "init" | Out-Null
+              Remove-Item -LiteralPath (Join-Path $repoDir ".git\info") -Recurse -Force
 
-              $taskPath = Join-Path $repoDir ".codex-tasks\task.md"
-              $summaryPath = Join-Path $repoDir ".codex-tasks\out-summary.md"
+              $relTaskPath = Join-Path $callerDir "rel-task.md"
               $cnText = "UTF-8 Chinese check: " + [char]0x4E2D + [char]0x6587 + [char]0x4EFB + [char]0x52A1 + [char]0x5355
-              [System.IO.File]::WriteAllText($taskPath, $cnText, $utf8NoBom)
+              [System.IO.File]::WriteAllText($relTaskPath, $cnText, $utf8NoBom)
 
               $env:CODEX_BIN = $mockCmd
               $env:MOCK_COMMIT = "0"
-              $outLines = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
-                  -Mode plan -WorkDir $repoDir -TaskFile $taskPath -SummaryFile $summaryPath
-              $rc = $LASTEXITCODE
+              $env:MOCK_SKIP_SUMMARY = "0"
+
+              # 1. Plan run from separate CWD using relative TaskFile & SummaryFile + R&D (v1) WorkDir
+              Push-Location $callerDir
+              try {
+                  $outLines = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
+                      -Mode plan -Model gpt-6.2-sol -ReasoningEffort high `
+                      -WorkDir $repoDir -TaskFile "rel-task.md" -SummaryFile "rel-out\out-summary.md"
+                  $rc = $LASTEXITCODE
+              } finally {
+                  Pop-Location
+              }
               $outJoined = ($outLines -join "`n")
               Write-Output $outJoined
               if ($rc -ne 0) { throw "$hostExe plan run failed with $rc" }
               if ($outJoined -notmatch "STATUS=OK") { throw "$hostExe missing STATUS=OK" }
               if ($outJoined -notmatch "SESSION_ID=11111111-2222-3333-4444-555555555555") { throw "$hostExe missing SESSION_ID" }
+              if ($outJoined -notmatch "exists=1, lines=1,") { throw "$hostExe unexpected summary line count" }
               if ($outJoined -notmatch "GIT_HEAD_UNCHANGED=true") { throw "$hostExe missing GIT_HEAD_UNCHANGED=true" }
 
+              $summaryPath = Join-Path $callerDir "rel-out\out-summary.md"
               $summaryText = [System.IO.File]::ReadAllText($summaryPath, $utf8NoBom)
               $expectedSummary = "Mock summary OK: " + $cnText
-              if ($summaryText -ne $expectedSummary) { throw "$hostExe UTF-8 summary mismatch (len=$($summaryText.Length) vs $($expectedSummary.Length)): $summaryText" }
+              if ($summaryText -ne $expectedSummary) { throw "$hostExe UTF-8 summary mismatch: $summaryText" }
 
               $excludeLines = [System.IO.File]::ReadAllLines((Join-Path $repoDir ".git\info\exclude"), $utf8NoBom)
               if ($excludeLines -notcontains ".codex-tasks/") { throw "$hostExe missing .codex-tasks/ in info/exclude" }
@@ -313,21 +364,50 @@ jobs:
               $gitStat = (git -C $repoDir status --short)
               if (-not [string]::IsNullOrWhiteSpace($gitStat)) { throw "$hostExe unexpected git status: $gitStat" }
 
-              # Rogue commit check must exit 3
+              # 2. Resume argument ordering (-ResumeLast and -SessionId)
+              $r1Summary = Join-Path $repoDir ".codex-tasks\r1-summary.md"
+              $r1Trace = Join-Path $repoDir ".codex-tasks\r1-trace.log"
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
+                  -Mode execute -ResumeLast -WorkDir $repoDir -TaskFile $relTaskPath -SummaryFile $r1Summary | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "$hostExe -ResumeLast failed" }
+              if (-not ([System.IO.File]::ReadAllText($r1Trace, $utf8NoBom)).Contains("resume --last")) { throw "$hostExe missing resume --last in trace" }
+
+              $r2Summary = Join-Path $repoDir ".codex-tasks\r2-summary.md"
+              $r2Trace = Join-Path $repoDir ".codex-tasks\r2-trace.log"
+              & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
+                  -Mode execute -SessionId "abc-123" -WorkDir $repoDir -TaskFile $relTaskPath -SummaryFile $r2Summary | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "$hostExe -SessionId failed" }
+              if (-not ([System.IO.File]::ReadAllText($r2Trace, $utf8NoBom)).Contains("abc-123 -")) { throw "$hostExe missing abc-123 - in trace" }
+
+              # 3. Missing summary file must report STATUS=MISSING_SUMMARY and exit 1
+              $env:MOCK_SKIP_SUMMARY = "1"
+              $missSummary = Join-Path $repoDir ".codex-tasks\miss-summary.md"
+              $ErrorActionPreference = "Continue"
+              $missOut = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
+                  -Mode plan -WorkDir $repoDir -TaskFile $relTaskPath -SummaryFile $missSummary 2>&1
+              $missRc = $LASTEXITCODE
+              $ErrorActionPreference = "Stop"
+              $env:MOCK_SKIP_SUMMARY = "0"
+              $missJoined = ($missOut -join "`n")
+              if ($missRc -ne 1) { throw "$hostExe expected exit code 1 on missing summary, got $missRc" }
+              if ($missJoined -notmatch "STATUS=MISSING_SUMMARY") { throw "$hostExe expected STATUS=MISSING_SUMMARY, got: $missJoined" }
+              if ($missJoined -match "STATUS=OK") { throw "$hostExe must not emit STATUS=OK when summary is missing" }
+
+              # 4. Rogue commit check must exit 3
               $env:MOCK_COMMIT = "1"
               $badSummary = Join-Path $repoDir ".codex-tasks\bad-summary.md"
-              $prevEap = $ErrorActionPreference
               $ErrorActionPreference = "Continue"
               $badOut = & $hostExe -NoProfile -ExecutionPolicy Bypass -File $scriptPath `
-                  -Mode execute -WorkDir $repoDir -TaskFile $taskPath -SummaryFile $badSummary 2>&1
+                  -Mode execute -WorkDir $repoDir -TaskFile $relTaskPath -SummaryFile $badSummary 2>&1
               $badRc = $LASTEXITCODE
-              $ErrorActionPreference = $prevEap
+              $ErrorActionPreference = "Stop"
               if ($badRc -ne 3) { throw "$hostExe expected exit code 3 on rogue commit, got $badRc" }
               if (($badOut -join "`n") -notmatch "GIT_COMMIT_VIOLATION=true") { throw "$hostExe missing GIT_COMMIT_VIOLATION=true" }
 
               Remove-Item -LiteralPath $tmpRoot -Recurse -Force
               Remove-Item Env:CODEX_BIN -ErrorAction SilentlyContinue
               Remove-Item Env:MOCK_COMMIT -ErrorAction SilentlyContinue
+              Remove-Item Env:MOCK_SKIP_SUMMARY -ErrorAction SilentlyContinue
           }
 
           Write-Output "All Windows PS 5.1 & PS 7 tests passed."
