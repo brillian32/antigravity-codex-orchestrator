@@ -147,7 +147,7 @@ function Invoke-NativeCapture {
             $proc.StandardInput.BaseStream.Write($StdinBytes, 0, $StdinBytes.Length)
             $proc.StandardInput.BaseStream.Flush()
         }
-        $proc.StandardInput.Close()
+        $proc.StandardInput.BaseStream.Close()
     }
 
     $proc.WaitForExit()

@@ -304,7 +304,8 @@ jobs:
               if ($outJoined -notmatch "GIT_HEAD_UNCHANGED=true") { throw "$hostExe missing GIT_HEAD_UNCHANGED=true" }
 
               $summaryText = [System.IO.File]::ReadAllText($summaryPath, $utf8NoBom)
-              if (-not $summaryText.Contains($cnText)) { throw "$hostExe UTF-8 Chinese text corrupted: $summaryText" }
+              $expectedSummary = "Mock summary OK: " + $cnText
+              if ($summaryText -ne $expectedSummary) { throw "$hostExe UTF-8 summary mismatch (len=$($summaryText.Length) vs $($expectedSummary.Length)): $summaryText" }
 
               $excludeLines = [System.IO.File]::ReadAllLines((Join-Path $repoDir ".git\info\exclude"), $utf8NoBom)
               if ($excludeLines -notcontains ".codex-tasks/") { throw "$hostExe missing .codex-tasks/ in info/exclude" }
@@ -330,3 +331,4 @@ jobs:
           }
 
           Write-Output "All Windows PS 5.1 & PS 7 tests passed."
+          exit 0
